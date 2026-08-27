@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+
+# Desk popup and sound for "the work you were waiting on is done". Never the phone:
+# a buzz has to keep meaning an agent is blocked on Rob's judgement, so use
+# agent-scream for that and this for everything else.
+
+set -uo pipefail
+
+die() {
+  printf 'agent-nudge: %s\n' "$*" >&2
+  exit 1
+}
+
+message="${*:-}"
+if [[ -z "$message" && ! -t 0 ]]; then
+  message="$(cat)"
+fi
+[[ -n "${message//[[:space:]]/}" ]] || message="finished the work you were waiting on"
+
+repo="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+repo="$(basename "${repo:-$PWD}")"
+
+body="$message
+
+$repo on $(hostname -s), $(date '+%H:%M %Z')"
+
+"${0%/*}/agent-notify" desk normal nudge "🍓🍓🍓 done 🍓🍓🍓" "$body" \
+  || die "no popup; Rob has NOT been told"
+
+printf 'nudged: %s\n' "${message//$'\n'/ }"

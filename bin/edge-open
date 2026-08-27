@@ -1,0 +1,31 @@
+#!/bin/sh
+# Default http(s) handler: hand the URL to Edge, then pull Edge to the front.
+#
+# On Wayland an app may only raise itself if the launcher passes it an XDG
+# activation token. xdg-open/gio cannot mint one, so externally-opened links
+# land in a background Edge tab with no visible sign that anything happened.
+# So we ask gnome-shell to do the activation, via the raise-window@local
+# extension in ~/.local/share/gnome-shell/extensions.
+
+EDGE=/usr/bin/microsoft-edge-stable
+
+setsid "$EDGE" "$@" >/dev/null 2>&1 &
+
+# An already-running Edge has a window immediately; a cold start needs a moment.
+n=0
+while [ "$n" -lt 25 ]; do
+    if gdbus call --session \
+            -d org.gnome.Shell \
+            -o /org/gnome/Shell/Extensions/RaiseWindow \
+            -m org.gnome.Shell.Extensions.RaiseWindow.ByWmClass microsoft-edge \
+            2>/dev/null | grep -q true; then
+        exit 0
+    fi
+    sleep 0.2
+    n=$((n + 1))
+done
+
+# Extension not loaded yet (needs a fresh login), or nothing matched: at least
+# say something happened, so a click never vanishes silently.
+notify-send -a "Microsoft Edge" -i microsoft-edge "Opened in Edge" "${1:-New window}" 2>/dev/null
+exit 0

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Print a YouTube video's transcript as timestamped plain text.
+
+Prefers publisher captions over auto-generated ones. Auto-generated VTT repeats
+the tail of each cue in the next one, so lines that are a prefix of their
+successor are dropped rather than emitted twice.
+"""
+import html
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHUNK_SECONDS = 20
+YT_DLP = str(Path.home() / ".local/bin/yt-dlp")
+
+
+def fetch_vtt(url, tmp):
+    # Globbing the language (en.*) pulls every machine translation too and trips
+    # a 429, so name only the tracks wanted. A failure on one track is tolerated
+    # as long as another landed.
+    proc = subprocess.run(
+        [YT_DLP, "--skip-download", "--write-subs", "--write-auto-subs",
+         "--sub-langs", "en,en-orig,en-GB,en-US", "--sub-format", "vtt",
+         "--no-warnings", "-o", str(tmp / "s.%(ext)s"), url],
+        capture_output=True, text=True, timeout=180,
+    )
+    found = sorted(tmp.glob("*.vtt"))
+    if not found:
+        raise SystemExit(proc.stderr.strip() or "no english captions for this video")
+    # A track without "-orig" and without "auto" in the name is the publisher's.
+    return min(found, key=lambda p: ("orig" in p.name, len(p.name)))
+
+
+def parse(vtt):
+    stamp = re.compile(r"^(\d\d):(\d\d):(\d\d)\.\d+\s+-->")
+    lines, at = [], 0
+    for raw in vtt.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = stamp.match(raw)
+        if m:
+            h, mi, s = (int(x) for x in m.groups())
+            at = h * 3600 + mi * 60 + s
+            continue
+        if raw.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) or not raw.strip():
+            continue
+        text = html.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+        if not text:
+            continue
+        if lines and (text.startswith(lines[-1][1]) or lines[-1][1].endswith(text)):
+            if len(text) > len(lines[-1][1]):
+                lines[-1] = (lines[-1][0], text)
+            continue
+        if lines and lines[-1][1] == text:
+            continue
+        lines.append((at, text))
+    return lines
+
+
+def clock(at):
+    if at >= 3600:
+        return f"{at // 3600}:{at // 60 % 60:02d}:{at % 60:02d}"
+    return f"{at // 60}:{at % 60:02d}"
+
+
+def emit(lines):
+    bucket, start = [], None
+    for at, text in lines:
+        if start is None:
+            start = at
+        bucket.append(text)
+        if at - start >= CHUNK_SECONDS:
+            print(f"{clock(start)} {' '.join(bucket)}")
+            bucket, start = [], None
+    if bucket:
+        print(f"{clock(start)} {' '.join(bucket)}")
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: yt-transcript <youtube-url>")
+    with tempfile.TemporaryDirectory() as d:
+        emit(parse(fetch_vtt(sys.argv[1], Path(d))))
+
+
+if __name__ == "__main__":
+    main()

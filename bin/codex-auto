@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Choose a Codex account from fresh app-server rate-limit data."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import functools
+import json
+import os
+import pathlib
+import selectors
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any
+
+
+AUTO_FLAGS = {
+    "--codex-auto-dry-run",
+    "--codex-auto-json",
+    "--codex-auto-self-test",
+    "--codex-auto-help",
+}
+
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    home: pathlib.Path
+
+
+# Selection policy (Rob, 2026-07-30): prefer weekly headroom — the team plan has no 5h
+# window, and Rob often has an interactive session draining one account, so headless runs
+# should go where the room is. Reset credits break ties; the 5h band check only bites on
+# plans that report a 5h window.
+FIVE_BAND = float(os.environ.get("RK_CODEX_AUTO_BAND", "10"))
+FIVE_BUFFER = float(os.environ.get("RK_CODEX_AUTO_FIVE_BUFFER", "15"))
+WEEKLY_BUFFER = float(os.environ.get("RK_CODEX_AUTO_WEEKLY_BUFFER", "5"))
+
+
+@dataclass(frozen=True)
+class Limits:
+    account: Account
+    five_hour_used: float | None
+    five_hour_left: float | None
+    weekly_used: float | None
+    weekly_left: float | None
+    reset_credits: int | None
+    raw: dict[str, Any]
+
+    @property
+    def five(self) -> float:
+        return self.five_hour_left if self.five_hour_left is not None else 101.0
+
+    @property
+    def weekly(self) -> float:
+        return self.weekly_left if self.weekly_left is not None else 101.0
+
+    @property
+    def resets(self) -> int:
+        return self.reset_credits if self.reset_credits is not None else 0
+
+    @property
+    def below_buffer(self) -> bool:
+        return self.five <= FIVE_BUFFER or self.weekly <= WEEKLY_BUFFER
+
+
+class ProbeError(RuntimeError):
+    pass
+
+
+def prepare_codex_home(codex_home: pathlib.Path) -> None:
+    default_home = pathlib.Path.home() / ".codex"
+    if not codex_home or codex_home == default_home:
+        return
+
+    codex_home.mkdir(parents=True, exist_ok=True)
+    for name in ("config.toml", "hooks.json", "rules", "skills", "plugins", "memories"):
+        target = default_home / name
+        link = codex_home / name
+        if not target.exists() and not target.is_symlink():
+            continue
+        if link.exists() or link.is_symlink():
+            continue
+        link.symlink_to(target, target_is_directory=target.is_dir())
+
+
+def request_rate_limits(account: Account, timeout: float = 15.0) -> dict[str, Any]:
+    prepare_codex_home(account.home)
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(account.home)
+    env.setdefault("NO_COLOR", "1")
+
+    proc = subprocess.Popen(
+        [
+            "codex",
+            "app-server",
+            "--stdio",
+            "--disable",
+            "prevent_idle_sleep",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        bufsize=1,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    init = {
+        "method": "initialize",
+        "id": 1,
+        "params": {
+            "clientInfo": {
+                "name": "codex-auto",
+                "title": "Codex auto account selector",
+                "version": "1",
+            },
+            "capabilities": None,
+        },
+    }
+    read = {"method": "account/rateLimits/read", "id": 2, "params": None}
+    proc.stdin.write(json.dumps(init, separators=(",", ":")) + "\n")
+    proc.stdin.write(json.dumps(read, separators=(",", ":")) + "\n")
+    proc.stdin.flush()
+
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    deadline = time.monotonic() + timeout
+    stderr_tail: list[str] = []
+
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not selector.get_map():
+                break
+
+            events = selector.select(max(0.1, min(0.5, deadline - time.monotonic())))
+            for key, _ in events:
+                line = key.fileobj.readline()
+                if line == "":
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.data == "stderr":
+                    stderr_tail.append(line.rstrip())
+                    stderr_tail = stderr_tail[-8:]
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("id") != 2:
+                    continue
+                if "error" in message:
+                    raise ProbeError(f"{account.name}: {message['error']}")
+                result = message.get("result")
+                if not isinstance(result, dict):
+                    raise ProbeError(f"{account.name}: malformed rate-limit response")
+                return result
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=2)
+
+    detail = f"; stderr: {' | '.join(stderr_tail)}" if stderr_tail else ""
+    raise ProbeError(f"{account.name}: timed out waiting for account/rateLimits/read{detail}")
+
+
+def number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    return None
+
+
+def window_used(snapshot: dict[str, Any], duration_minutes: int) -> float | None:
+    for window_name in ("primary", "secondary"):
+        window = snapshot.get(window_name)
+        if not isinstance(window, dict):
+            continue
+        if window.get("windowDurationMins") == duration_minutes:
+            return number(window.get("usedPercent"))
+    return None
+
+
+def limits_from_response(account: Account, response: dict[str, Any]) -> Limits:
+    snapshot = response.get("rateLimits")
+    if not isinstance(snapshot, dict):
+        raise ProbeError(f"{account.name}: missing rateLimits")
+
+    five_used = window_used(snapshot, 300)
+    weekly_used = window_used(snapshot, 10080)
+    reset_credits = None
+    credits = response.get("rateLimitResetCredits")
+    if isinstance(credits, dict):
+        available = credits.get("availableCount")
+        if isinstance(available, int):
+            reset_credits = available
+
+    return Limits(
+        account=account,
+        five_hour_used=five_used,
+        five_hour_left=(100.0 - five_used) if five_used is not None else None,
+        weekly_used=weekly_used,
+        weekly_left=(100.0 - weekly_used) if weekly_used is not None else None,
+        reset_credits=reset_credits,
+        raw=response,
+    )
+
+
+def default_accounts() -> list[Account]:
+    home = pathlib.Path.home()
+    return [
+        Account("work", pathlib.Path(os.environ.get("RK_CODEX_WORK_HOME", home / ".codex-work"))),
+        Account("dev", pathlib.Path(os.environ.get("RK_CODEX_DEV_HOME", home / ".codex-dev"))),
+    ]
+
+
+def query_all(accounts: list[Account]) -> tuple[list[Limits], list[str]]:
+    limits: list[Limits] = []
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(accounts)) as executor:
+        futures = {executor.submit(request_rate_limits, account): account for account in accounts}
+        for future in concurrent.futures.as_completed(futures):
+            account = futures[future]
+            try:
+                limits.append(limits_from_response(account, future.result()))
+            except Exception as exc:
+                errors.append(f"{account.name}: {exc}")
+    limits.sort(key=lambda item: item.account.name)
+    return limits, errors
+
+
+def fmt_percent(value: float | None) -> str:
+    if value is None:
+        return "unknown"
+    rounded = round(value, 1)
+    if rounded == int(rounded):
+        return f"{int(rounded)}%"
+    return f"{rounded}%"
+
+
+def describe(limits: Limits) -> str:
+    bits = [
+        f"{limits.account.name}",
+        f"5h left {fmt_percent(limits.five_hour_left)}",
+        f"weekly left {fmt_percent(limits.weekly_left)}",
+    ]
+    if limits.reset_credits is not None:
+        bits.append(f"resets {limits.reset_credits}")
+    return " (".join([bits[0], ", ".join(bits[1:]) + ")"])
+
+
+def concentrate_order(a: Limits, b: Limits) -> int:
+    if abs(a.five - b.five) > FIVE_BAND:
+        return -1 if a.five < b.five else 1
+    if a.weekly != b.weekly:
+        return -1 if a.weekly > b.weekly else 1
+    if a.resets != b.resets:
+        return -1 if a.resets > b.resets else 1
+    if a.five != b.five:
+        return -1 if a.five < b.five else 1
+    if a.account.name != b.account.name:
+        return -1 if a.account.name < b.account.name else 1
+    return 0
+
+
+def choose(limits: list[Limits]) -> Limits:
+    if not limits:
+        raise ProbeError("no account rate limits available")
+    candidates = [item for item in limits if not item.below_buffer]
+    if candidates:
+        return min(candidates, key=functools.cmp_to_key(concentrate_order))
+    # Every account is already inside the overage buffer: least-bad is most headroom.
+    return min(limits, key=lambda item: (-item.five, -item.weekly, item.account.name))
+
+
+def run_self_test() -> int:
+    work = Account("work", pathlib.Path("/tmp/codex-work"))
+    dev = Account("dev", pathlib.Path("/tmp/codex-dev"))
+    work_limits = limits_from_response(
+        work,
+        {
+            "rateLimits": {
+                "primary": {"usedPercent": 1, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 58, "windowDurationMins": 10080},
+            },
+            "rateLimitResetCredits": {"availableCount": 3},
+        },
+    )
+    dev_limits = limits_from_response(
+        dev,
+        {
+            "rateLimits": {
+                "primary": {"usedPercent": 35, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 90, "windowDurationMins": 10080},
+            },
+            "rateLimitResetCredits": {"availableCount": 1},
+        },
+    )
+    assert work_limits.five_hour_left == 99
+    assert dev_limits.weekly_left == 10
+    assert choose([work_limits, dev_limits]).account.name == "dev"
+
+    reordered = limits_from_response(
+        work,
+        {
+            "rateLimits": {
+                "primary": {"usedPercent": 58, "windowDurationMins": 10080},
+                "secondary": {"usedPercent": 1, "windowDurationMins": 300},
+            }
+        },
+    )
+    assert reordered.five_hour_left == 99
+    assert reordered.weekly_left == 42
+
+    weekly_only = limits_from_response(
+        work,
+        {
+            "rateLimits": {
+                "primary": {"usedPercent": 58, "windowDurationMins": 10080},
+                "secondary": None,
+            }
+        },
+    )
+    assert weekly_only.five_hour_left is None
+    assert weekly_only.weekly_left == 42
+
+    tie_a = Limits(work, 50, 50, 20, 80, None, {})
+    tie_b = Limits(dev, 50, 50, 90, 10, None, {})
+    assert choose([tie_a, tie_b]).account.name == "work"
+
+    exhausted_five = Limits(dev, 100, 0, 80, 20, None, {})
+    available = Limits(work, 20, 80, 20, 80, None, {})
+    assert choose([exhausted_five, available]).account.name == "work"
+
+    exhausted_weekly = Limits(work, 80, 20, 100, 0, None, {})
+    assert choose([exhausted_weekly, available]).account.name == "work"
+
+    both_buffered_a = Limits(work, 100, 0, 90, 10, None, {})
+    both_buffered_b = Limits(dev, 90, 10, 100, 0, None, {})
+    assert choose([both_buffered_a, both_buffered_b]).account.name == "dev"
+
+    reset_tie_more = Limits(work, 50, 50, 50, 50, 5, {})
+    reset_tie_less = Limits(dev, 50, 50, 50, 50, 1, {})
+    assert choose([reset_tie_more, reset_tie_less]).account.name == "work"
+
+    credits_beat_weekly_in_band = Limits(work, 50, 50, 20, 80, 5, {})
+    lower_weekly = Limits(dev, 50, 50, 90, 10, 0, {})
+    assert choose([credits_beat_weekly_in_band, lower_weekly]).account.name == "work"
+
+    unknown_rich = Limits(work, None, None, 0, 100, 4, {})
+    unknown_poor = Limits(dev, None, None, 0, 100, 1, {})
+    assert choose([unknown_rich, unknown_poor]).account.name == "work"
+
+    in_band_high = Limits(work, 40, 60, 20, 80, 4, {})
+    in_band_low = Limits(dev, 50, 50, 20, 80, 1, {})
+    assert choose([in_band_low, in_band_high]).account.name == "work"
+
+    out_of_band_low = Limits(dev, 55, 45, 20, 80, 1, {})
+    assert choose([out_of_band_low, in_band_high]).account.name == "dev"
+
+    five_buffered_out = Limits(dev, 86, 14, 20, 80, 9, {})
+    healthy = Limits(work, 84, 16, 20, 80, 0, {})
+    assert choose([five_buffered_out, healthy]).account.name == "work"
+
+    weekly_buffered_out = Limits(dev, 20, 80, 96, 4, 9, {})
+    assert choose([weekly_buffered_out, healthy]).account.name == "work"
+
+    print("codex-auto self-test: ok")
+    return 0
+
+
+def parse_args(argv: list[str]) -> tuple[list[str], bool, bool, bool, bool]:
+    passthrough: list[str] = []
+    dry_run = False
+    json_output = False
+    self_test = False
+    help_requested = False
+    for arg in argv:
+        if arg not in AUTO_FLAGS:
+            passthrough.append(arg)
+            continue
+        if arg == "--codex-auto-dry-run":
+            dry_run = True
+        elif arg == "--codex-auto-json":
+            json_output = True
+            dry_run = True
+        elif arg == "--codex-auto-self-test":
+            self_test = True
+        elif arg == "--codex-auto-help":
+            help_requested = True
+    return passthrough, dry_run, json_output, self_test, help_requested
+
+
+def print_help() -> None:
+    print(
+        "Usage: codex-auto [--codex-auto-dry-run] [--codex-auto-json] [--codex-auto-self-test] [codex args...]"
+    )
+    print("Chooses between RK_CODEX_WORK_HOME and RK_CODEX_DEV_HOME using fresh Codex rate limits.")
+
+
+def main(argv: list[str]) -> int:
+    passthrough, dry_run, json_output, self_test, help_requested = parse_args(argv)
+    if help_requested:
+        print_help()
+        return 0
+    if self_test:
+        return run_self_test()
+
+    limits, errors = query_all(default_accounts())
+    if not limits:
+        for error in errors:
+            print(f"codex-auto: {error}", file=sys.stderr)
+        return 1
+
+    selected = choose(limits)
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "selected": selected.account.name,
+                    "accounts": [
+                        {
+                            "name": item.account.name,
+                            "codexHome": str(item.account.home),
+                            "fiveHourLeft": item.five_hour_left,
+                            "weeklyLeft": item.weekly_left,
+                            "resetCredits": item.reset_credits,
+                        }
+                        for item in limits
+                    ],
+                    "errors": errors,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        details = "; ".join(
+            describe(item)
+            for item in sorted(limits, key=functools.cmp_to_key(concentrate_order))
+        )
+        print(f"codex-auto: choosing {selected.account.name}; {details}", file=sys.stderr)
+        for error in errors:
+            print(f"codex-auto: warning: {error}", file=sys.stderr)
+
+    if dry_run:
+        return 0
+
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(selected.account.home)
+    os.execvpe(
+        "codex",
+        ["codex", "--dangerously-bypass-approvals-and-sandbox", *passthrough],
+        env,
+    )
+    return 127
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

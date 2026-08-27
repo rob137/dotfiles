@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+
+set -u
+
+CONFIG_FILE="${AGENT_NOTIFY_CONFIG:-$HOME/.config/agent-notify/env}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-notify"
+LOG_FILE="$STATE_DIR/agent-notify.log"
+
+mkdir -p "$STATE_DIR"
+
+log() {
+  printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG_FILE"
+}
+
+load_config() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+
+  local line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+
+    key="${line%%=*}"
+    value="${line#*=}"
+    value="${value%\"}"
+    value="${value#\"}"
+    value="${value%\'}"
+    value="${value#\'}"
+
+    # Already-set environment wins, so a caller can override for one invocation.
+    case "$key" in
+      NTFY_TOPIC|NTFY_SERVER|NTFY_TIMEOUT|AGENT_NOTIFY_ENABLED|AGENT_NOTIFY_PHONE|AGENT_NOTIFY_DESKTOP|AGENT_NOTIFY_SOUND|AGENT_NOTIFY_SOUND_OK|AGENT_NOTIFY_SOUND_ERROR|AGENT_NOTIFY_DEBUG)
+        [[ -n "${!key:-}" ]] || export "$key=$value"
+        ;;
+    esac
+  done <"$CONFIG_FILE"
+}
+
+is_off() {
+  local value="${1:-1}"
+  [[ "$value" == "0" || "$value" == "false" ]]
+}
+
+json_field() {
+  local input="$1"
+  local field="$2"
+  jq -r "$field // empty" 2>/dev/null <<<"$input" || true
+}
+
+# Claude Code writes the session name into the transcript: custom-title records for
+# a /rename, ai-title for its own generated name. Both are rewritten every turn and
+# ai-title lands last, so a /rename only wins if it is checked first.
+# Read from the end: transcripts run to tens of MB and only the last one matters.
+session_name_from_transcript() {
+  local transcript="$1"
+  local line name
+
+  [[ -n "$transcript" && -f "$transcript" ]] || return 0
+
+  line="$(tac "$transcript" 2>/dev/null | grep -m1 '"type":"custom-title"' || true)"
+  name="$(json_field "$line" '.customTitle')"
+
+  if [[ -z "$name" ]]; then
+    line="$(tac "$transcript" 2>/dev/null | grep -m1 '"type":"ai-title"' || true)"
+    name="$(json_field "$line" '.aiTitle')"
+  fi
+
+  if [[ -z "$name" ]]; then
+    line="$(tac "$transcript" 2>/dev/null | grep -m1 '"type":"last-prompt"' || true)"
+    name="$(json_field "$line" '.lastPrompt')"
+  fi
+
+  name="${name//$'\n'/ }"
+  if (( ${#name} > 70 )); then
+    name="${name:0:69}…"
+  fi
+  printf '%s' "$name"
+}
+
+repo_name_for_cwd() {
+  local cwd="$1"
+  local root
+
+  if [[ -n "$cwd" && -d "$cwd" ]]; then
+    root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "$root" ]]; then
+      basename "$root"
+      return 0
+    fi
+    basename "$cwd"
+    return 0
+  fi
+
+  basename "$PWD"
+}
+
+send_ntfy() {
+  local title="$1"
+  local body="$2"
+  local server="${NTFY_SERVER:-https://ntfy.sh}"
+  local timeout="${NTFY_TIMEOUT:-5}"
+  local topic="${NTFY_TOPIC:-}"
+
+  if is_off "${AGENT_NOTIFY_PHONE:-1}"; then
+    log "phone disabled; skipped"
+    return 0
+  fi
+
+  if [[ -z "$topic" || "$topic" == "replace-me" ]]; then
+    log "missing NTFY_TOPIC in $CONFIG_FILE; skipped $title"
+    return 0
+  fi
+
+  if curl -fsS --max-time "$timeout" \
+    -H "Title: $title" \
+    -H "Tags: computer" \
+    --data-binary "$body" \
+    "${server%/}/$topic" >/dev/null 2>&1; then
+    log "ntfy sent: $title"
+    return 0
+  fi
+
+  log "ntfy send failed: $title"
+  return 0
+}
+
+SOUND_DIR=/usr/share/sounds/freedesktop/stereo
+
+# complete.oga is the brightest short one-shot in the freedesktop theme (~4.5kHz centroid).
+play_sound() {
+  local kind="$1"
+  local file
+
+  if is_off "${AGENT_NOTIFY_SOUND:-1}"; then
+    return 0
+  fi
+
+  if [[ "$kind" == "error" ]]; then
+    file="${AGENT_NOTIFY_SOUND_ERROR:-$SOUND_DIR/dialog-warning.oga}"
+  else
+    file="${AGENT_NOTIFY_SOUND_OK:-$SOUND_DIR/complete.oga}"
+  fi
+  [[ -f "$file" ]] || { log "sound file missing: $file"; return 0; }
+
+  local player
+  for player in canberra-gtk-play pw-play paplay; do
+    command -v "$player" >/dev/null 2>&1 || continue
+    case "$player" in
+      canberra-gtk-play) setsid -f "$player" -f "$file" >/dev/null 2>&1 ;;
+      *) setsid -f "$player" "$file" >/dev/null 2>&1 ;;
+    esac
+    log "sound: $player $(basename "$file")"
+    return 0
+  done
+
+  log "no audio player found"
+}
+
+# Replaces this tool's previous desktop notification instead of stacking a new one.
+send_desktop() {
+  local app="$1"
+  local urgency="$2"
+  local title="$3"
+  local body="$4"
+  local slug="${5:-agent}"
+
+  if is_off "${AGENT_NOTIFY_DESKTOP:-1}"; then
+    log "desktop disabled; skipped"
+    return 0
+  fi
+
+  command -v notify-send >/dev/null 2>&1 || { log "notify-send not installed"; return 1; }
+  [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+
+  local id_file="$STATE_DIR/$slug.notify-id"
+  local previous_id new_id
+  previous_id="$(cat "$id_file" 2>/dev/null || true)"
+  [[ "$previous_id" =~ ^[0-9]+$ ]] || previous_id=0
+
+  new_id="$(notify-send --print-id --replace-id="$previous_id" \
+    --app-name="$app" --urgency="$urgency" --icon=utilities-terminal \
+    "$title" "$body" 2>/dev/null || true)"
+
+  if [[ "$new_id" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$new_id" >"$id_file"
+    log "desktop sent: $title"
+    return 0
+  fi
+
+  log "desktop send failed: $title"
+  return 1
+}
+
+# Popup and sound only, for tools that own their own phone policy (agent-scream,
+# agent-nudge). AGENT_NOTIFY_ENABLED gates the hook stream, not a deliberate alert.
+desk_only() {
+  local urgency="${1:-normal}"
+  local slug="${2:-desk}"
+  local title="${3:-Agent}"
+  local body="${4:-}"
+
+  load_config
+
+  if [[ "$urgency" == "critical" ]]; then
+    play_sound error
+  else
+    play_sound ok
+  fi
+
+  send_desktop Agent "$urgency" "$title" "$body" "$slug"
+}
+
+main() {
+  local tool="${1:-agent}"
+
+  if [[ "$tool" == "desk" ]]; then
+    shift
+    desk_only "$@"
+    return
+  fi
+
+  local input
+  input="$(cat || true)"
+
+  load_config
+
+  if is_off "${AGENT_NOTIFY_ENABLED:-1}"; then
+    log "disabled; skipped"
+    return 0
+  fi
+
+  local app
+  case "$tool" in
+    codex) app="Codex" ;;
+    claude) app="Claude Code" ;;
+    test) app="Agent notifier" ;;
+    *) app="$tool" ;;
+  esac
+
+  local event cwd repo session slot title body status error urgency
+  event="$(json_field "$input" '.hook_event_name')"
+  cwd="$(json_field "$input" '.cwd')"
+  [[ -n "$cwd" ]] || cwd="$PWD"
+  repo="$(repo_name_for_cwd "$cwd")"
+  session="$(session_name_from_transcript "$(json_field "$input" '.transcript_path')")"
+  urgency="normal"
+
+  # One notification slot per session, so concurrent sessions do not overwrite each other.
+  slot="$tool"
+  case "$(json_field "$input" '.session_id')" in
+    ?*) slot="$tool-$(json_field "$input" '.session_id')" ;;
+  esac
+
+  if [[ "${AGENT_NOTIFY_DEBUG:-0}" == "1" ]]; then
+    log "payload keys: $(jq -r 'keys | join(",")' <<<"$input" 2>/dev/null)"
+  fi
+
+  if [[ "$tool" == "test" ]]; then
+    title="Agent notifier test"
+    body="Test notification from $(hostname -s)"
+  else
+    if [[ "$event" == "StopFailure" ]]; then
+      error="$(json_field "$input" '.error')"
+      [[ -n "$error" ]] || error="error"
+      status="$app stopped with $error"
+      urgency="critical"
+    else
+      status="$app finished"
+    fi
+
+    if [[ -n "$session" ]]; then
+      title="$session"
+      body="$status · $repo on $(hostname -s)"
+    else
+      title="$status"
+      body="$repo on $(hostname -s)"
+    fi
+  fi
+
+  if [[ "$urgency" == "critical" ]]; then
+    play_sound error
+  else
+    play_sound ok
+  fi
+
+  send_desktop "$app" "$urgency" "$title" "$body" "$slot"
+  send_ntfy "$title" "$body"
+}
+
+main "$@"

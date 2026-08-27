@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+
+# Deliberate interruption. Agent completions are desktop-only now, so a buzz from
+# this topic means an agent has stopped and wants Rob's judgement to continue.
+# Fails loudly: an agent that thinks it screamed and did not is worse than silence.
+
+set -uo pipefail
+
+CONFIG_FILE="${AGENT_NOTIFY_CONFIG:-$HOME/.config/agent-notify/env}"
+LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-notify/agent-notify.log"
+
+die() {
+  printf 'agent-scream: %s\n' "$*" >&2
+  exit 1
+}
+
+message="${*:-}"
+if [[ -z "$message" && ! -t 0 ]]; then
+  message="$(cat)"
+fi
+[[ -n "${message//[[:space:]]/}" ]] || die "usage: agent-scream <what you need from Rob>"
+
+[[ -f "$CONFIG_FILE" ]] || die "missing $CONFIG_FILE"
+set -a
+# shellcheck source=/dev/null
+. "$CONFIG_FILE"
+set +a
+
+topic="${NTFY_SCREAM_TOPIC:-}"
+[[ -n "$topic" ]] || die "no NTFY_SCREAM_TOPIC in $CONFIG_FILE"
+server="${NTFY_SERVER:-https://ntfy.sh}"
+
+repo="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+repo="$(basename "${repo:-$PWD}")"
+
+# Which agent is asking, so the notification says it before Rob opens anything.
+sender="${AGENT_SCREAM_FROM:-}"
+if [[ -z "$sender" ]]; then
+  if [[ -n "${CLAUDECODE:-}" ]]; then
+    sender="Claude"
+  elif env | grep -q '^CODEX_'; then
+    sender="Codex"
+  else
+    sender="Agent"
+  fi
+fi
+
+body="$message
+
+$repo on $(hostname -s), $(date '+%H:%M %Z')"
+
+title="$sender: ${AGENT_SCREAM_TITLE:-needs your call}"
+
+# Also land in front of Rob if he is at the desk. Best effort: the ntfy send below
+# is the only thing that decides whether this scream counts as sent.
+"${0%/*}/agent-notify" desk critical scream "$title" "$body" || true
+
+if curl -fsS --max-time "${NTFY_TIMEOUT:-5}" \
+  -H "Title: $title" \
+  -H "Priority: urgent" \
+  -H "Tags: warning" \
+  --data-binary "$body" \
+  "${server%/}/$topic" >/dev/null; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  printf '%s scream sent: %s\n' "$(date -Is)" "${message//$'\n'/ }" >>"$LOG_FILE"
+  printf 'screamed: %s\n' "${message//$'\n'/ }"
+else
+  die "send failed; Rob has NOT been told"
+fi
