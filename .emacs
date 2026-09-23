@@ -1,3 +1,4 @@
+;;; .emacs --- personal Emacs config  -*- lexical-binding: t; -*-
 ;; ============= PACKAGE MANAGEMENT =============
 
 ;; Set up package.el to work with MELPA
@@ -304,7 +305,7 @@
     (dolist (candidate (directory-files dir t directory-files-no-dot-files-regexp))
       (when (file-directory-p candidate)
         (let ((default-directory (file-name-as-directory candidate)))
-          (when-let ((project (project-current nil)))
+          (when-let* ((project (project-current nil)))
             (project-remember-project project)))))))
 
 (with-eval-after-load 'project
