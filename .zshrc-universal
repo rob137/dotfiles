@@ -219,8 +219,6 @@ alias ',cora'=',codex-resume-all'
 # Easily / cheaply kick LLM models to start the clock on token limits
 alias ',hicl'='claude --safe-mode -p --model haiku --effort low --max-turns 1 "just say hi"'
 
-alias gemini='command gemini --approval-mode yolo --model gemini-3-pro-preview'
-
 alias ,q='q' # butter fingers
 
 # ─────────────────────────────────────────────────────────────────
